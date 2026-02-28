@@ -12,7 +12,7 @@ import re
 import urllib.parse
 from dataclasses import asdict, dataclass, field
 
-import httpx
+from curl_cffi.requests import AsyncSession
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
@@ -140,19 +140,25 @@ def _fallback_regex_item_id(html: str) -> str | None:
 
 
 async def search_item(
-    client: httpx.AsyncClient, item_name: str
+    session: AsyncSession, item_name: str
 ) -> FoundItem | None:
     """
-    Search Walmart for *item_name*.
+    Search Walmart for *item_name* using curl_cffi to impersonate
+    Chrome's TLS fingerprint (bypasses PerimeterX bot detection).
     Returns a FoundItem on success, or None.
     """
     query = urllib.parse.quote_plus(item_name)
     url = SEARCH_URL.format(query=query)
 
     try:
-        resp = await client.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+        resp = await session.get(
+            url,
+            headers=HEADERS,
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=True,
+        )
         resp.raise_for_status()
-    except httpx.HTTPError as exc:
+    except Exception as exc:
         logger.warning("Network error searching '%s': %s", item_name, exc)
         return None
 
@@ -192,9 +198,9 @@ async def build_cart(items: list[str]) -> CartResult:
     found: list[FoundItem] = []
     not_found: list[str] = []
 
-    async with httpx.AsyncClient() as client:
+    async with AsyncSession(impersonate="chrome") as session:
         for item_name in items:
-            result = await search_item(client, item_name)
+            result = await search_item(session, item_name)
             if result:
                 logger.info(
                     "Found: %-28s → %s  %s",

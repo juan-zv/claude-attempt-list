@@ -80,6 +80,13 @@ class CartResponse(BaseModel):
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 
+@app.get("/")
+async def root():
+    """Redirect browsers hitting the root URL to the interactive docs."""
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(url="/docs")
+
+
 @app.get("/health")
 async def health_check():
     """Simple liveness probe for load balancers / container orchestrators."""
