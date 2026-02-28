@@ -1,45 +1,23 @@
 """
-walmart_cart.py
----------------
-Converts a list of grocery item strings into a Walmart.com add-to-cart link,
-showing each matched product name and price before building the URL.
+walmart.py — Core search + cart-link builder.
 
-Requirements:
-    pip install requests beautifulsoup4
-
-Usage:
-    Edit GROCERY_LIST below, then:
-        python walmart_cart.py
-
-    Or import and call:
-        from walmart_cart import build_walmart_cart_url
-        url = build_walmart_cart_url(["milk", "eggs", "bread"])
+Async-first, logging-based, no CLI side-effects.
+Designed to be imported by the FastAPI layer (api.py).
 """
 
+import asyncio
 import json
+import logging
 import re
-import time
 import urllib.parse
-import webbrowser
+from dataclasses import asdict, dataclass, field
 
-import requests
+import httpx
 from bs4 import BeautifulSoup
 
-# ─── CONFIGURE YOUR GROCERY LIST HERE ────────────────────────────────────────
-GROCERY_LIST = [
-    "whole milk gallon",
-    "large eggs dozen",
-    "sourdough bread",
-    "cheddar cheese",
-    "chicken breast",
-    "romaine lettuce",
-    "roma tomatoes",
-    "orange juice",
-    "skippy peanut butter",
-]
-# ─────────────────────────────────────────────────────────────────────────────
+logger = logging.getLogger(__name__)
 
-OPEN_IN_BROWSER = False   # Set False to just print the URL without opening it
+# ── Constants ─────────────────────────────────────────────────────────────────
 
 HEADERS = {
     "User-Agent": (
@@ -53,24 +31,57 @@ HEADERS = {
 }
 
 SEARCH_URL = "https://www.walmart.com/search?q={query}"
-CART_URL   = "https://affil.walmart.com/cart/addToCart?items={items}"
+CART_URL = "https://affil.walmart.com/cart/addToCart?items={items}"
+
+REQUEST_TIMEOUT = 12.0  # seconds
+RATE_LIMIT_DELAY = 1.0  # seconds between requests — avoids Walmart rate-limiting
 
 
-def extract_price(item: dict) -> str:
-    """
-    Pull a human-readable price string from a Walmart search result item dict.
-    Walmart stores price data in a few different shapes depending on item type.
-    """
-    # Shape 1: priceInfo.currentPrice.price (most common for groceries)
+# ── Data models ───────────────────────────────────────────────────────────────
+
+
+@dataclass
+class FoundItem:
+    searched_item: str
+    id: str
+    name: str
+    price: str
+    url: str
+
+
+@dataclass
+class CartResult:
+    cart_url: str
+    items_found: int
+    total_requested: int
+    estimated_total: float
+    found: list[FoundItem] = field(default_factory=list)
+    not_found: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "cart_url": self.cart_url,
+            "items_found": self.items_found,
+            "total_requested": self.total_requested,
+            "estimated_total": self.estimated_total,
+            "found": [asdict(item) for item in self.found],
+            "not_found": self.not_found,
+        }
+
+
+# ── Internal helpers ──────────────────────────────────────────────────────────
+
+
+def _extract_price(item: dict) -> str:
+    """Pull a human-readable price string from a Walmart search-result dict."""
     try:
         price = item["priceInfo"]["currentPrice"]["price"]
-        unit  = item["priceInfo"]["currentPrice"].get("currencyUnit", "$")
+        unit = item["priceInfo"]["currentPrice"].get("currencyUnit", "$")
         if price:
             return f"{unit}{float(price):.2f}"
     except (KeyError, TypeError):
         pass
 
-    # Shape 2: priceInfo.linePrice  e.g. "$3.98"
     try:
         line = item["priceInfo"]["linePrice"]
         if line:
@@ -78,7 +89,6 @@ def extract_price(item: dict) -> str:
     except (KeyError, TypeError):
         pass
 
-    # Shape 3: top-level "price" float
     try:
         price = item["price"]
         if price:
@@ -89,11 +99,11 @@ def extract_price(item: dict) -> str:
     return "price unknown"
 
 
-def extract_items_from_next_data(html: str) -> list:
-    """Parse Walmart's __NEXT_DATA__ JSON and return the list of search result items."""
-    soup       = BeautifulSoup(html, "html.parser")
+def _extract_items_from_next_data(html: str) -> list[dict]:
+    """Parse Walmart's __NEXT_DATA__ JSON blob and return the item list."""
+    soup = BeautifulSoup(html, "html.parser")
     script_tag = soup.find("script", {"id": "__NEXT_DATA__"})
-    if not script_tag:
+    if not script_tag or not script_tag.string:
         return []
 
     try:
@@ -101,11 +111,9 @@ def extract_items_from_next_data(html: str) -> list:
     except json.JSONDecodeError:
         return []
 
-    # Path: props → pageProps → initialData → searchResult → itemStacks[n] → items
     try:
         stacks = (
-            data["props"]["pageProps"]["initialData"]
-                ["searchResult"]["itemStacks"]
+            data["props"]["pageProps"]["initialData"]["searchResult"]["itemStacks"]
         )
         for stack in stacks:
             items = stack.get("items", [])
@@ -117,8 +125,8 @@ def extract_items_from_next_data(html: str) -> list:
     return []
 
 
-def fallback_regex_item_id(html: str):
-    """Last-resort: grep raw HTML for the first usItemId or /ip/ URL."""
+def _fallback_regex_item_id(html: str) -> str | None:
+    """Last-resort regex scrape for a numeric item id."""
     m = re.search(r'"usItemId"\s*:\s*"(\d+)"', html)
     if m:
         return m.group(1)
@@ -128,130 +136,104 @@ def fallback_regex_item_id(html: str):
     return None
 
 
-def search_item(item_name: str):
+# ── Public async API ──────────────────────────────────────────────────────────
+
+
+async def search_item(
+    client: httpx.AsyncClient, item_name: str
+) -> FoundItem | None:
     """
-    Search Walmart for item_name.
-    Returns a dict with keys: id, name, price, url  — or None if not found.
+    Search Walmart for *item_name*.
+    Returns a FoundItem on success, or None.
     """
     query = urllib.parse.quote_plus(item_name)
-    url   = SEARCH_URL.format(query=query)
+    url = SEARCH_URL.format(query=query)
 
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=12)
+        resp = await client.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
-    except requests.RequestException as e:
-        print(f"  [ERROR] Network error for '{item_name}': {e}")
+    except httpx.HTTPError as exc:
+        logger.warning("Network error searching '%s': %s", item_name, exc)
         return None
 
-    html    = resp.text
-    results = extract_items_from_next_data(html)
+    html = resp.text
+    results = _extract_items_from_next_data(html)
 
-    # Walk results; pick the first one with a valid numeric item ID
     for result in results:
         item_id = str(result.get("usItemId") or result.get("id") or "").strip()
         if not item_id or not item_id.isdigit():
             continue
 
-        name  = result.get("name") or result.get("displayName") or item_name
-        price = extract_price(result)
-        link  = f"https://www.walmart.com/ip/{item_id}"
+        name = result.get("name") or result.get("displayName") or item_name
+        price = _extract_price(result)
+        link = f"https://www.walmart.com/ip/{item_id}"
+        return FoundItem(
+            searched_item=item_name, id=item_id, name=name, price=price, url=link
+        )
 
-        return {"id": item_id, "name": name, "price": price, "url": link}
-
-    # Fallback: regex scrape for item ID (price will be unknown)
-    item_id = fallback_regex_item_id(html)
-    if item_id:
-        return {
-            "id":    item_id,
-            "name":  item_name,
-            "price": "price unknown",
-            "url":   f"https://www.walmart.com/ip/{item_id}",
-        }
+    fallback_id = _fallback_regex_item_id(html)
+    if fallback_id:
+        return FoundItem(
+            searched_item=item_name,
+            id=fallback_id,
+            name=item_name,
+            price="price unknown",
+            url=f"https://www.walmart.com/ip/{fallback_id}",
+        )
 
     return None
 
 
-
-def build_walmart_cart_url(grocery_list: list, open_browser: bool = OPEN_IN_BROWSER) -> dict:
+async def build_cart(items: list[str]) -> CartResult:
     """
-    Given a list of grocery strings, search Walmart for each, then return
-    a single add-to-cart URL containing all found items.
-    
-    Modified to return a dictionary with rich data for API usage.
+    Search Walmart for every string in *items* and return a CartResult
+    containing the aggregated add-to-cart URL and per-item details.
     """
-    found     = []   # list of result dicts
-    not_found = []   # item strings that had no match
+    found: list[FoundItem] = []
+    not_found: list[str] = []
 
-    print(f"\n🛒  Building Walmart cart for {len(grocery_list)} item(s)...\n")
-    print(f"  {'Item searched':<28}  {'Matched product':<42}  Price")
-    print("  " + "-" * 80)
-
-    for item in grocery_list:
-        result = search_item(item)
-        if result:
-            name_trunc = (result["name"][:40] + "…") if len(result["name"]) > 41 else result["name"]
-            print(f"  {item:<28}  {name_trunc:<42}  {result['price']}")
-            # Give back the original search item as well 
-            result["searched_item"] = item
-            found.append(result)
-        else:
-            print(f"  {item:<28}  {'— NOT FOUND —':<42}")
-            not_found.append(item)
-        time.sleep(1.1)   # be polite; avoids rate-limiting
-
-    print("  " + "-" * 80)
+    async with httpx.AsyncClient() as client:
+        for item_name in items:
+            result = await search_item(client, item_name)
+            if result:
+                logger.info(
+                    "Found: %-28s → %s  %s",
+                    item_name,
+                    result.name[:40],
+                    result.price,
+                )
+                found.append(result)
+            else:
+                logger.info("Not found: %s", item_name)
+                not_found.append(item_name)
+            # Sequential delay to avoid rate-limiting
+            await asyncio.sleep(RATE_LIMIT_DELAY)
 
     if not found:
-        print("\n  ❌  No items found. Cannot build a cart URL.")
-        return {
-            "cart_url": "",
-            "items_found": 0,
-            "total_requested": len(grocery_list),
-            "estimated_total": 0.0,
-            "found_details": [],
-            "not_found": not_found
-        }
+        return CartResult(
+            cart_url="",
+            items_found=0,
+            total_requested=len(items),
+            estimated_total=0.0,
+            found=[],
+            not_found=not_found,
+        )
 
-    # Estimate subtotal (best-effort; some prices may be unknown)
+    # Estimate subtotal (best-effort)
     total = 0.0
-    for r in found:
-        m = re.search(r"[\d.]+", r["price"])
+    for f in found:
+        m = re.search(r"[\d.]+", f.price)
         if m:
             total += float(m.group())
 
-    ids      = ",".join(r["id"] for r in found)
+    ids = ",".join(f.id for f in found)
     cart_url = CART_URL.format(items=ids)
 
-    print(f"\n  Items found : {len(found)} / {len(grocery_list)}")
-    if total > 0:
-        print(f"  Est. total  : ${total:.2f}  (before tax & fees)")
-
-    print(f"\n  {'='*78}")
-    print(f"  ✅  WALMART ADD-TO-CART LINK")
-    print(f"  {'='*78}")
-    print(f"\n  {cart_url}\n")
-    print(f"  {'='*78}\n")
-
-    if not_found:
-        print(f"  ⚠️  Items not found — search manually:")
-        for nf in not_found:
-            print(f"       • {nf}")
-        print()
-
-    if open_browser:
-        print("  🌐  Opening link in your browser...")
-        webbrowser.open(cart_url)
-
-    return {
-        "cart_url": cart_url,
-        "items_found": len(found),
-        "total_requested": len(grocery_list),
-        "estimated_total": total,
-        "found_details": found,
-        "not_found": not_found
-    }
-
-
-if __name__ == "__main__":
-    result = build_walmart_cart_url(GROCERY_LIST)
-    # the returned result dict holds everything needed
+    return CartResult(
+        cart_url=cart_url,
+        items_found=len(found),
+        total_requested=len(items),
+        estimated_total=round(total, 2),
+        found=found,
+        not_found=not_found,
+    )

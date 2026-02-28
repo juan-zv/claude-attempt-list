@@ -1,44 +1,109 @@
-from typing import List
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-import uvicorn
-from main import build_walmart_cart_url
+"""
+api.py — FastAPI application for the Walmart Cart Generator.
 
-app = FastAPI(title="Walmart Cart API", description="API to generate a Walmart add-to-cart link from a list of items.")
+Run with:
+    uvicorn api:app --host 0.0.0.0 --port 8000
+"""
+
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from main import build_cart
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+
+# ── Lifespan (startup / shutdown hooks) ───────────────────────────────────────
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Walmart Cart API is starting up")
+    yield
+    logger.info("Walmart Cart API is shutting down")
+
+
+# ── App ───────────────────────────────────────────────────────────────────────
+
+app = FastAPI(
+    title="Walmart Cart API",
+    description="Receives a list of grocery items and returns a Walmart add-to-cart link.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # tighten in production
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ── Schemas ───────────────────────────────────────────────────────────────────
+
 
 class GroceryListRequest(BaseModel):
-    items: List[str]
+    items: list[str] = Field(
+        ..., min_length=1, max_length=50,
+        examples=[["whole milk gallon", "sourdough bread", "cheddar cheese"]],
+        description="List of grocery item search strings (1–50 items).",
+    )
+
+
+class FoundItemResponse(BaseModel):
+    searched_item: str
+    id: str
+    name: str
+    price: str
+    url: str
+
 
 class CartResponse(BaseModel):
     cart_url: str
     items_found: int
     total_requested: int
     estimated_total: float
-    found_details: list
-    not_found: List[str]
+    found: list[FoundItemResponse]
+    not_found: list[str]
+
+
+# ── Endpoints ─────────────────────────────────────────────────────────────────
+
+
+@app.get("/health")
+async def health_check():
+    """Simple liveness probe for load balancers / container orchestrators."""
+    return {"status": "ok"}
+
 
 @app.post("/generate-cart", response_model=CartResponse)
 async def generate_cart(request: GroceryListRequest):
-    if not request.items:
-        raise HTTPException(status_code=400, detail="The items list cannot be empty.")
-    
+    """
+    Accept a JSON body with an `items` array of grocery search strings.
+    Returns the Walmart add-to-cart URL and per-item details.
+    """
+    logger.info("Received request with %d item(s)", len(request.items))
+
     try:
-        result_dict = build_walmart_cart_url(request.items, open_browser=False)
-        
-        if not result_dict["cart_url"]:
-            raise HTTPException(status_code=404, detail="No items were found, couldn't generate a cart.")
+        result = await build_cart(request.items)
+    except Exception:
+        logger.exception("Unexpected error while building cart")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
-        return CartResponse(
-            cart_url=result_dict["cart_url"],
-            items_found=result_dict["items_found"], 
-            total_requested=result_dict["total_requested"],
-            estimated_total=result_dict["estimated_total"],
-            found_details=result_dict["found_details"],
-            not_found=result_dict["not_found"]
+    if not result.cart_url:
+        raise HTTPException(
+            status_code=404,
+            detail="No items could be found on Walmart for the given list.",
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
-if __name__ == "__main__":
-    # Run the server on port 8000
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    return result.to_dict()

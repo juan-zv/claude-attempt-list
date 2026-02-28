@@ -1,12 +1,12 @@
 [project]
-name = "claude-attempt-list"
-version = "0.1.0"
-description = "Add your description here"
+name = "walmart-cart-api"
+version = "1.0.0"
+description = "REST API that converts a grocery list into a Walmart add-to-cart link."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "beautifulsoup4>=4.14.3",
     "fastapi>=0.134.0",
-    "requests>=2.32.5",
-    "uvicorn>=0.41.0",
+    "httpx>=0.28.0",
+    "uvicorn[standard]>=0.41.0",
 ]
