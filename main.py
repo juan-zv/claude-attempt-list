@@ -163,6 +163,15 @@ async def search_item(
         return None
 
     html = resp.text
+    logger.info(
+        "Response for '%s': status=%s, length=%d, has __NEXT_DATA__=%s, has usItemId=%s, title=%s",
+        item_name,
+        resp.status_code,
+        len(html),
+        '"__NEXT_DATA__"' if '__NEXT_DATA__' in html else 'NO',
+        'YES' if 'usItemId' in html else 'NO',
+        (html.split("<title>")[1].split("</title>")[0][:80]) if "<title>" in html else "no-title",
+    )
     results = _extract_items_from_next_data(html)
 
     for result in results:
